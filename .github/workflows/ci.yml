@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-speedup-demo]
   pull_request:
     branches: [main]
 
@@ -171,17 +171,40 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' testcontainers/Cargo.toml | head -n1)
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+      # Speedup: the Dockerfile compiles s2 inside the image with BuildKit cache
+      # mounts, which the GitHub Actions cache does not keep, so every run
+      # recompiled from scratch. Build the same binary on the runner instead,
+      # where Swatinem/rust-cache keeps the compiled dependencies, with the same
+      # flags and build stamps the Dockerfile uses, then package that binary
+      # into the same distroless runtime image.
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build s2 release binary on the runner
+        env:
+          S2_BUILD_CHANNEL: docker
+          S2_GIT_REV: ${{ steps.source_revision.outputs.value }}
+        run: cargo build --locked --release --package s2-cli --bin s2
+      - name: Stage the runtime image
+        run: |
+          mkdir -p .ci-image
+          cp target/release/s2 .ci-image/s2
+          cat > .ci-image/Dockerfile <<'EOF'
+          FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+          LABEL org.opencontainers.image.source="https://github.com/s2-streamstore/s2"
+          LABEL org.opencontainers.image.documentation="https://github.com/s2-streamstore/s2/releases"
+          WORKDIR /app
+          COPY s2 /app/s2
+          ENTRYPOINT ["./s2"]
+          EOF
       - name: Build local S2 Docker image
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
-          context: .
+          context: .ci-image
           target: runtime
           tags: ghcr.io/s2-streamstore/s2:${{ steps.image-version.outputs.value }}
           load: true
-          build-args: |
-            S2_GIT_REV=${{ steps.source_revision.outputs.value }}
-          cache-from: type=gha,scope=s2-testcontainers
-          cache-to: type=gha,mode=max,scope=s2-testcontainers
       - name: Verify image source revision
         env:
           S2_GIT_REV: ${{ steps.source_revision.outputs.value }}
